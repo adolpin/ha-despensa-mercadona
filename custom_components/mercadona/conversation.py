@@ -281,6 +281,81 @@ def option_words(cands: list[dict[str, Any]]) -> list[str]:
     return sorted(words)
 
 
+# Sizes, as the question says them ("2 kg", "117 g", "6 x 125 g") and as they are
+# spoken back ("2 kg", "dos kilos", "medio kilo", "kilo y medio"): unit -> (base, factor).
+_UNITS: dict[str, tuple[str, float]] = {
+    "kg": ("g", 1000), "kilo": ("g", 1000), "kilos": ("g", 1000),
+    "kilogramo": ("g", 1000), "kilogramos": ("g", 1000),
+    "g": ("g", 1), "gr": ("g", 1), "grs": ("g", 1), "gramo": ("g", 1), "gramos": ("g", 1),
+    "l": ("ml", 1000), "litro": ("ml", 1000), "litros": ("ml", 1000),
+    "ml": ("ml", 1), "mililitro": ("ml", 1), "mililitros": ("ml", 1),
+    "cl": ("ml", 10), "centilitro": ("ml", 10), "centilitros": ("ml", 10),
+    "ud": ("ud", 1), "uds": ("ud", 1), "unidad": ("ud", 1), "unidades": ("ud", 1),
+}
+# Units that mean one when said without a number ("el de kilo", "la de litro").
+_UNIT_WORDS = {"kilo", "kilogramo", "litro", "unidad"}
+_SIZE_NUM = (r"\d+(?:[.,]\d+)?|media|medio|" + "|".join(
+    sorted((k for k in _NUMBERS if " " not in k), key=len, reverse=True)))
+_SIZE_RE = re.compile(
+    rf"(?<![\w.,])(?:(?P<n>{_SIZE_NUM})\s*)?(?P<u>{'|'.join(sorted(_UNITS, key=len, reverse=True))})"
+    r"(?P<half>\s+y\s+medi[oa])?(?!\w)")
+_DOZEN_RE = re.compile(r"(?<!\w)(?P<half>media\s+)?docena(?!\w)")
+
+
+def _size_text(text: str) -> str:
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9.,]+", " ", text)
+
+
+def sizes(text: str) -> list[tuple[str, float]]:
+    """'2 Kg.' -> [('g', 2000)]; 'medio kilo' -> [('g', 500)]; '6 x 125 g' -> [('g', 125)];
+    'una docena' -> [('ud', 12)]. A bare number is not a size (it is an ordinal)."""
+    text = _size_text(text)
+    out: list[tuple[str, float]] = []
+    for m in _SIZE_RE.finditer(text):
+        n, unit = m["n"], m["u"]
+        if n is None and unit not in _UNIT_WORDS and not m["half"]:
+            continue
+        if n in ("media", "medio"):
+            value = 0.5
+        elif n is None:
+            value = 1.0
+        else:
+            value = _to_number(n.rstrip(".,")) or 0.0
+        if m["half"]:
+            value += 0.5
+        base, factor = _UNITS[unit]
+        if value > 0:
+            out.append((base, round(value * factor, 3)))
+    for m in _DOZEN_RE.finditer(text):
+        out.append(("ud", 6.0 if m["half"] else 12.0))
+    return out
+
+
+# Hassil also matches a sentence word inside a longer word ("l" in "la luz", "gr" in
+# "grueso", "ud" in "salud"): short units only go in as the literal size ("117 g").
+_SHORT_UNITS = {"g", "gr", "grs", "l", "cl", "ud", "uds"}
+
+
+def _size_words(cands: list[dict[str, Any]]) -> set[str]:
+    """What may be said back for the sizes of these options: the size as the question
+    says it ("117 g", "1,5 kg") and the longer unit words ("kilos", "gramos")."""
+    words: set[str] = set()
+    bases: set[str] = set()
+    for c in cands:
+        size = (c.get("size_short") or "").strip().lower()
+        found = sizes(size)
+        if not found:
+            continue
+        bases.update(b for b, _ in found)
+        words.add(size)
+        words.add(size.replace(",", "."))
+    words.update(u for u, (b, _) in _UNITS.items() if b in bases and u not in _SHORT_UNITS)
+    if "ud" in bases:
+        words.add("docena")
+    return words
+
+
 def answer_sentences(doubts: list[Doubt]) -> list[str]:
     """Fixed answer sentences plus "<anything> <word of an option> <anything>"."""
     words: set[str] = set()
@@ -288,9 +363,38 @@ def answer_sentences(doubts: list[Doubt]) -> list[str]:
         # Every candidate held, not only the three said: the one meant may be 4th or
         # 5th ("fideo mediano" while asking about cabello, grueso and orientales).
         words.update(option_words(d.candidates))
+        # And the size, said when two options share a name ("mandarina (2 kg)").
+        words.update(_size_words(d.candidates))
     if not words:
         return list(ANSWER_SENTENCES)
     return [*ANSWER_SENTENCES, f"[{{pre}}] ({'|'.join(sorted(words))}) [{{post}}]"]
+
+
+def _size_matches(c: dict[str, Any], said: list[tuple[str, float]]) -> bool:
+    own = sizes(c.get("size_short") or "")
+    return any(b == sb and abs(v - sv) <= max(1e-6, 0.005 * v)
+               for b, v in own for sb, sv in said)
+
+
+def _label_hits(c: dict[str, Any], words: list[str]) -> int:
+    label = _norm(_label(c)).split()
+    return sum(1 for w in words
+               if w not in _STOP and any(x.startswith(w) for x in label))
+
+
+def _best(d: Doubt, indexes: Any, words: list[str]) -> list[dict[str, Any]]:
+    """Among the candidates at these indexes, the ones that best fit the words said.
+    Every candidate held, said or not: the one meant may be 4th ("fideo mediano" while
+    asking about orientales, cabello and grueso). The most words matched wins; on a tie,
+    an option said over one not said ("cabello de ángel" over "cabello de ángel
+    integral", 5th). More than one back means asking again."""
+    scored = [((_label_hits(d.candidates[i], words),
+                d.offset <= i < d.offset + OPTIONS_SPOKEN), d.candidates[i])
+              for i in indexes]
+    if not scored:
+        return []
+    best = max(k for k, _ in scored)
+    return [c for k, c in scored if k == best]
 
 
 def question(d: Doubt) -> str:
@@ -631,13 +735,25 @@ class AssistHandler:
             verb = "quito" if d.action == "remove" else "añado"
             return self._next(key, session, f"Vale, no {verb} {d.query}.")
 
+        said_sizes = sizes(user_input.text)
         if any(w in {"mas", "otras", "otros", "otra", "otro"} for w in words) \
-                and not any(w in _ORDINALS for w in words):
+                and not any(w in _ORDINALS for w in words) and not said_sizes:
             return await self._more(key, session, d, coordinator)
 
         offered = d.offered()
         chosen: list[dict[str, Any]] = []
-        if words and words[0] in {"todos", "todas"}:
+        if said_sizes:
+            # "2 kg", "la de dos kilos", "mandarina de 2 kg": the size said in the
+            # question. Before the ordinals: "2 kg" is not the second option.
+            same = [i for i, c in enumerate(d.candidates)
+                    if _size_matches(c, said_sizes)]
+            unit_words = set(_UNITS) | {"docena", "media", "medio", "x", "por"}
+            winners = _best(d, same, [w for w in words if w not in unit_words
+                                      and w not in _NUMBERS and not w.isdigit()])
+            if len(winners) != 1:
+                return "No he entendido cuál. " + question(d)
+            chosen = winners
+        elif words and words[0] in {"todos", "todas"}:
             chosen = offered
         elif len(words) >= 2 and words[0] in {"los", "las"} and words[1] in _ORDINALS:
             chosen = offered[:_ORDINALS[words[1]]]
@@ -651,21 +767,8 @@ class AssistHandler:
                 return "No he entendido cuál. " + question(d)
             chosen = [offered[n - 1]]
         else:
-            said = [w for w in words if w not in _STOP]
-            scored = []
-            # Every candidate held, said or not: the one meant may be 4th ("fideo
-            # mediano" while asking about orientales, cabello and grueso). The most words
-            # matched wins; on a tie, an option said over one not said ("cabello de
-            # ángel" over "cabello de ángel integral", 5th); any other tie asks again.
-            for i, c in enumerate(d.candidates):
-                label = _norm(f"{c.get('short', '')} {c.get('brand') or ''} "
-                              f"{c.get('name', '')}").split()
-                hits = sum(1 for w in said if any(x.startswith(w) for x in label))
-                said_option = d.offset <= i < d.offset + OPTIONS_SPOKEN
-                scored.append(((hits, said_option), c))
-            best = max((k for k, _ in scored), default=(0, False))
-            winners = [c for k, c in scored if k == best and best[0] > 0]
-            if len(winners) != 1:
+            winners = _best(d, range(len(d.candidates)), words)
+            if len(winners) != 1 or not _label_hits(winners[0], words):
                 return "No he entendido cuál. " + question(d)
             chosen = winners
 
